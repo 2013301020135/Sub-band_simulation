@@ -13,6 +13,7 @@ import psutil
 import numpy as np
 import libstempo as lt
 import libstempo.toasim as ltt
+import csv  # MODIFIED: for saving seed CSV
 
 
 class Band:
@@ -89,7 +90,7 @@ def make_directories(datad, testdir, comtdir, realdir, make=False):
     return extrad
 
 
-def tempo2_fake_simulate(pf, rmssub, subfreq, subbw, **kwargs):
+def tempo2_fake_simulate(pf, rmssub, subfreq, subbw, ranidum=None, **kwargs):
     """Simulate ToA for given pulsar based on its par file.
     Input: cadence, number of observation each time, regular/random hour angle, the maximum absolute hour angle allowed,
     simulation start date in MJD, simulation end date in MJD, observation telescope, rms in ToA,
@@ -99,6 +100,7 @@ def tempo2_fake_simulate(pf, rmssub, subfreq, subbw, **kwargs):
     :param rmssub: the root-mean-square of ToA at the specific subband
     :param subfreq: the central frequency of the specific subband to simulate ToA at
     :param subbw: the bandwidth of the specific subband to simulate ToA at
+    :param ranidum: random seed for tempo2 fake (negative seven-digit integer), per pulsar
     """
     extrad = make_directories(kwargs['datadir'], kwargs['testd'], kwargs['comtd'], kwargs['reald'])
     outdir = f"{kwargs['datadir']}/{extrad}{psrn_from_parfile(pf)}"
@@ -106,8 +108,8 @@ def tempo2_fake_simulate(pf, rmssub, subfreq, subbw, **kwargs):
                "-ha", str(kwargs['maxha']), "-randha", kwargs['rha'], "-tel", kwargs['tel'], "-withpn", "-setref",
                "-start", str(kwargs['mjds']), "-end", str(kwargs['mjde']), "-rms", str(1e-3 * rmssub),
                "-freq", str(subfreq), "-bw", str(subbw), "-o", str(outdir+".simulate")]
-    if kwargs['ranidum'] is not None:
-        command.extend(["-idum", str(kwargs['ranidum'])])
+    if ranidum is not None:
+        command.extend(["-idum", str(ranidum)])
     subprocess.run(command, check=True)
 
 
@@ -157,7 +159,7 @@ def save_paras(**kwargs):
         f.writelines("Parameter information:\n")
         f.writelines(f"Relative path to the directory containing the par files: {kwargs['datadir']}\n")
         f.writelines(f"{len(psrns)} pulsars are used in simulation: \n")
-        f.writelines(f"{pf} " for pf in psrns)
+        f.writelines(f"{psrn} " for psrn in psrns)
         f.writelines("\n")
         f.writelines(f"Directory for output simulation tim files: {kwargs['timd']}\n")
         f.writelines(f"Directory for result par and tim files: {kwargs['resd']}\n")
@@ -184,8 +186,24 @@ def save_paras(**kwargs):
                      f"flux - {kwargs['refflux']} μJy, spectral index - {kwargs['refgamma']}\n")
         f.writelines(f"Maximum absolute hour angle allowed: {kwargs['maxha']}, ")
         f.writelines("random hour angle\n" if kwargs['rha'] == 'y' else "regular hour angle\n")
-        f.writelines(f"Random tempo2 seed: {kwargs['ranidum']}\n" if kwargs['ranidum'] is not None else "")
-        f.writelines(f"Random number seed: {kwargs['randnum']}\n" if kwargs['randnum'] is not None else "")
+        # MODIFIED: record the seed and generated list
+        if kwargs.get('randwn_seed') is not None:
+            f.writelines(f"Random seed to generate per-pulsar white noise seeds: {kwargs['randwn_seed']}\n")
+        else:
+            f.writelines("Random seed to generate per-pulsar white noise seeds: None\n")
+        if kwargs.get('randwn_list') is not None:
+            f.writelines(f"Per-pulsar tempo2 random seeds for WN: {kwargs['randwn_list']}\n")
+        else:
+            f.writelines("Per-pulsar tempo2 random seeds for WN: None\n")
+        if kwargs.get('randrn_seed') is not None:
+            f.writelines(f"Random seed to generate per-pulsar red noise seeds: {kwargs['randrn_seed']}\n")
+        else:
+            f.writelines("Random seed to generate per-pulsar red noise seeds: None\n")
+        if kwargs.get('randrn_list') is not None:
+            f.writelines(f"Per-pulsar tempo2 random seeds for RN/DM: {kwargs['randrn_list']}\n")
+        else:
+            f.writelines("Per-pulsar tempo2 random seeds for RN/DM: None\n")
+        f.writelines(f"Random number seed for GWB: {kwargs['randnum']}\n" if kwargs['randnum'] is not None else "")
         if kwargs['wfp']:
             f.writelines("Export WN from par file to noisefile \n")
         if kwargs['rfp']:
@@ -201,6 +219,13 @@ def save_paras(**kwargs):
         if kwargs['gwb']:
             f.writelines(f"Gravitational Wave Background injection: amplitude - {kwargs['gwbamp']}, "
                          f"gamma - {kwargs['gwbgamma']}, No. of points used in interpolation - {kwargs['gwbnpts']}\n")
+            msg = (f"Maximum multipole of GW power decomposition - {kwargs['lmax']}, "
+                   f"lowest frequency 1/(howml * T) - {kwargs['gwbhowml']}, ")
+            if kwargs['nocorr']:
+                msg += "Add red noise with no correlation\n"
+            else:
+                msg += "\n"
+            f.writelines(msg)
             f.writelines(f"Maximum multipole of GW power decomposition - {kwargs['lmax']}, "
                          f"lowest frequency 1/(howml * T) - {kwargs['gwbhowml']}, "
                          f"Add red noise with no correlation\n" if kwargs['nocorr'] else "\n")
@@ -285,11 +310,12 @@ def noise_from_parfile(par, **kwargs):
     return kwargs
 
 
-def inject_noise(psrobj, par, **kwargs):
+def inject_noise(psrobj, par, ranidum=None, **kwargs):
     """Inject red noise and DM noise to libstempo psr object based on settings.
 
     :param psrobj: the libstempo psr object to inject noise
     :param par: the par file for the pulsar to inject noise
+    :param ranidum: per-pulsar seed (negative integer) to be used as -(ranidum) for RN and DM
 
     :return: psrobj: the libstempo psr object with noise injected
     """
@@ -301,20 +327,16 @@ def inject_noise(psrobj, par, **kwargs):
         kwargs = noise_from_parfile(par, **kwargs)
     if kwargs['rn']:
         print(f"RN injecting: amplitude {kwargs['rnamp']}, gamma {kwargs['rngamma']}, components {kwargs['rnc']}")
+        seed_for_rn = -ranidum if ranidum is not None else None
         ltt.add_rednoise(psrobj, kwargs['rnamp'], kwargs['rngamma'],
-                         components=kwargs['rnc'], tspan=kwargs['rntspan'], seed=kwargs['randnum'])
+                         components=kwargs['rnc'], tspan=kwargs['rntspan'], seed=seed_for_rn)
         print(f"PSR {psrobj.name}, par: {psrobj.parfile}, tim: {psrobj.timfile}")
         print(f"RN injected: amplitude {kwargs['rnamp']}, gamma {kwargs['rngamma']}, components {kwargs['rnc']}")
     if kwargs['dmn']:
         print(f"DM injecting: amplitude {kwargs['dmnamp']}, gamma {kwargs['dmngamma']}, components {kwargs['dmnc']}")
-        # ltt.add_dm(psrobj, kwargs['dmnamp'], kwargs['dmngamma'],
-        #            components=kwargs['dmnc'], seed=kwargs['randnum'])
+        seed_for_dm = -ranidum if ranidum is not None else None
         ltt.add_dm(psrobj, kwargs['dmnamp'] * 1400 * 1400 * 2.41e-4, kwargs['dmngamma'],
-                   components=kwargs['dmnc'], seed=kwargs['randnum'])
-        # Convert the enterprise DM amplitude to the libstempo DM amplitude
-        # ltt.add_dm(psrobj, kwargs['dmnamp'] * np.sqrt(12) * np.pi, kwargs['dmngamma'],
-        #            components=kwargs['dmnc'], seed=kwargs['randnum'])
-        # Convert the run_enterprise DM amplitude to the libstempo DM amplitude
+                   components=kwargs['dmnc'], seed=seed_for_dm)
         print(f"PSR {psrobj.name}, par: {psrobj.parfile}, tim: {psrobj.timfile}")
         print(f"DM injected: amplitude {kwargs['dmnamp']}, gamma {kwargs['dmngamma']}, components {kwargs['dmnc']}")
     return psrobj
@@ -343,10 +365,15 @@ def write_noisefile(jsn, par, psrname, frompar=True):
                     e = line.split()
                     newline = f'    "{psrname}_{e[-2]}_log10_tnequad": {e[-1]},\n'
                     jslines.append(newline)
+                elif "TNECORR" in line:
+                    e = line.split()
+                    newline = f'    "{psrname}_{e[-2]}_log10_ecorr": {e[-1]},\n'
+                    jslines.append(newline)               
         jslines[-1] = jslines[-1][:-2] + ' \n'
     else:
         jslines.append(f'    "{psrname}_efac": 1,\n')
-        jslines.append(f'    "{psrname}_log10_tnequad": -10\n')
+        jslines.append(f'    "{psrname}_log10_tnequad": -10,\n')
+        jslines.append(f'    "{psrname}_log10_ecorr": -8\n')
     with open(jsn, 'w') as nf:
         nf.writelines('{ \n')
         nf.writelines(jslines)
@@ -407,8 +434,13 @@ if __name__ == '__main__':
     parser.add_argument('--sigl', '--sigma-l', type=float, default=1, help='The weights of noise in L Band')
     parser.add_argument('--sigs', '--sigma-s', type=float, default=1, help='The weights of noise in S Band')
     parser.add_argument('--narray', '--num-array', type=int, default=64, help='Number of total arrays')
-    parser.add_argument('--ranidum', '--random-tempo2-seed', type=int, default=None, help='Specify random tempo2 seed')
-    parser.add_argument('--randnum', '--random-number-seed', type=int, default=None, help='Specify random number seed')
+    # MODIFIED: changed ranidum back to a single integer (seed)
+    parser.add_argument('--randwnsd', '--random-white-seed', type=int, default=None,
+                        help='Seed for generating per-pulsar white noise tempo2 random seeds (negative seven-digit integers).')
+    parser.add_argument('--randrnsd', '--random-red-seed', type=int, default=None,
+                        help='Seed for generating per-pulsar red noise tempo2 random seeds (negative seven-digit integers).')
+    parser.add_argument('--randnum', '--random-number-seed', type=int, default=None,
+                        help='Specify random number seed for GWB only.')
     parser.add_argument('--tel', type=str, default='meerkat', help='The name of the telescope')
     parser.add_argument('--refsig', '--reference-sigma', type=float, default=1,
                         help='The rms of Gaussian noise in micro-second when all telescope are in reference frequency')
@@ -416,7 +448,7 @@ if __name__ == '__main__':
                         help='The reference frequency in MHz')
     parser.add_argument('--refflux', '--reference-flux', type=float, default=1,
                         help='The reference flux in micro-Jy at reference frequency')  # Add coefficient
-    parser.add_argument('--refgamma', '--reference-gamma', type=float, default=None, 
+    parser.add_argument('--refgamma', '--reference-gamma', type=float, default=None,
                         help='The reference spectral index')
     parser.add_argument('--wfp', '--white-from-par', action='store_true',
                         help='Use the white noise parameters in par file for writing json noise files if called')
@@ -492,10 +524,10 @@ if __name__ == '__main__':
     args_keys = ['parfile', 'datadir', 'testd', 'comtd', 'reald', 'timd', 'resd', 'chaind', 'noised', 'maxha', 'rha',
                  'cad', 'nobs', 'mjds', 'mjde', 'tel', 'narray', 'reffreq', 'refsig', 'refflux', 'refgamma',
                  'ruhfb', 'rlb', 'rsb', 'nuhfb', 'nlb', 'nsb', 'nsbuhf', 'nsbl', 'nsbs', 'cfrequhf', 'cfreql', 'cfreqs',
-                 'bwuhf', 'bwl', 'bws', 'siguhf', 'sigl', 'sigs', 'wfp', 'rfp', 'dfp', 'rul', 'dul', 
-                 'rn', 'rnamp', 'rngamma', 'rnc', 'rntspan', 'dmn', 'dmnamp', 'dmngamma', 'dmnc', 'nocorr', 
-                 'gwb', 'gwbamp', 'gwbgamma', 'gwbnpts', 'turnover', 'gwbf0', 'gwbbeta', 'gwbpower', 'gwbhowml', 'lmax', 
-                 'ranidum', 'randnum', 'rlzno', 'strategy', 'skipfake', 'skipinject']
+                 'bwuhf', 'bwl', 'bws', 'siguhf', 'sigl', 'sigs', 'wfp', 'rfp', 'dfp', 'rul', 'dul',
+                 'rn', 'rnamp', 'rngamma', 'rnc', 'rntspan', 'dmn', 'dmnamp', 'dmngamma', 'dmnc', 'nocorr',
+                 'gwb', 'gwbamp', 'gwbgamma', 'gwbnpts', 'turnover', 'gwbf0', 'gwbbeta', 'gwbpower', 'gwbhowml', 'lmax',
+                 'randwnsd', 'randrnsd', 'randnum', 'rlzno', 'strategy', 'skipfake', 'skipinject']
     kw_args = {key: getattr(args, key) for key in args_keys if hasattr(args, key)}
 
     if args.rha:
@@ -510,38 +542,74 @@ if __name__ == '__main__':
     extradir = make_directories(datadir, kw_args['testd'], kw_args['comtd'], kw_args['reald'], make=True)
     check_directory(datadir + extradir + kw_args['timd'])
     describe = describe_name(**kw_args)
+
+    # MODIFIED: generate per-pulsar ranidum list from a single seed
+    npsr = len(psrnlist)
+    if args.randwnsd is not None:
+        rng = np.random.default_rng(seed=args.randwnsd)
+        randwn_list = rng.integers(-9999999, -999999, size=npsr).tolist()
+        kw_args['randwn_seed'] = args.randwnsd
+    else:
+        rng = np.random.default_rng()
+        randwn_list = rng.integers(-9999999, -999999, size=npsr).tolist()
+        kw_args['randwn_seed'] = None
+    kw_args['randwn_list'] = randwn_list
+
+    if args.randrnsd is not None:
+        rng = np.random.default_rng(seed=args.randrnsd)
+        randrn_list = rng.integers(-9999999, -999999, size=npsr).tolist()
+        kw_args['randrn_seed'] = args.randrnsd
+    else:
+        rng = np.random.default_rng()
+        randrn_list = rng.integers(-9999999, -999999, size=npsr).tolist()
+        kw_args['randrn_seed'] = None
+    kw_args['randrn_list'] = randrn_list
+
+    # MODIFIED: write a single CSV file with all pulsar seeds
+    seed_csv_path = os.path.join(datadir + extradir + kw_args['timd'], "psr_seeds.csv")
+    with open(seed_csv_path, 'w', newline='') as csvfile:
+        writer = csv.writer(csvfile)
+        writer.writerow(["Pulsar", "WN Seed", "RN Seed"])
+        for psrn, wnseed, rnseed in zip(psrnlist, randwn_list, randrn_list):
+            writer.writerow([psrn, wnseed, rnseed])
+    print(f"Saved all pulsar seeds to {seed_csv_path}")
+
     info = save_paras(**kw_args)
 
     tppsr = []
-    for parfile, psrn in zip(par_files, psrnlist):
+    for idx, (parfile, psrn) in enumerate(zip(par_files, psrnlist)):
+        randwn_val = randwn_list[idx]
         timlines = ["FORMAT 1 \n"]
 
         if kw_args['nuhfb'] != 0 and not kw_args['skipfake']:
-            U_Band = Band(kw_args['cfrequhf'], kw_args['bwuhf'], kw_args['ruhfb'], 
+            U_Band = Band(kw_args['cfrequhf'], kw_args['bwuhf'], kw_args['ruhfb'],
                           kw_args['nuhfb'], kw_args['nsbuhf'], kw_args['siguhf'])
             rms_uhf = U_Band.calculate_rms(kw_args['reffreq'], kw_args['refsig'], kw_args['refgamma'])
             for j, rms_sub in enumerate(rms_uhf):
-                tempo2_fake_simulate(parfile, rms_sub, U_Band.subfreq[j], U_Band.subbw, **kw_args)
+                tempo2_fake_simulate(parfile, rms_sub, U_Band.subfreq[j], U_Band.subbw,
+                                     ranidum=randwn_val, **kw_args)
                 target = f"{psrn}_UHF_{j + 1}.tim"
                 os.rename(datadir + extradir + f"{psrn}.simulate", datadir + extradir + kw_args['timd'] + target)
                 timlines.append(f"INCLUDE {target} \n")
 
         if kw_args['nlb'] != 0 and not kw_args['skipfake']:
-            L_Band = Band(kw_args['cfreql'], kw_args['bwl'], kw_args['rlb'], 
+            L_Band = Band(kw_args['cfreql'], kw_args['bwl'], kw_args['rlb'],
                           kw_args['nlb'], kw_args['nsbl'], kw_args['sigl'])
             rms_l = L_Band.calculate_rms(kw_args['reffreq'], kw_args['refsig'], kw_args['refgamma'])
             for j, rms_sub in enumerate(rms_l):
-                tempo2_fake_simulate(parfile, rms_sub, L_Band.subfreq[j], L_Band.subbw, **kw_args)
+                tempo2_fake_simulate(parfile, rms_sub, L_Band.subfreq[j], L_Band.subbw,
+                                     ranidum=randwn_val, **kw_args)
                 target = f"{psrn}_L_{j + 1}.tim"
                 os.rename(datadir + extradir + f"{psrn}.simulate", datadir + extradir + kw_args['timd'] + target)
                 timlines.append(f"INCLUDE {target} \n")
 
         if kw_args['nsb'] != 0 and not kw_args['skipfake']:
-            S_Band = Band(kw_args['cfreqs'], kw_args['bws'], kw_args['rsb'], 
+            S_Band = Band(kw_args['cfreqs'], kw_args['bws'], kw_args['rsb'],
                           kw_args['nsb'], kw_args['nsbs'], kw_args['sigs'])
             rms_s = S_Band.calculate_rms(kw_args['reffreq'], kw_args['refsig'], kw_args['refgamma'])
             for j, rms_sub in enumerate(rms_s):
-                tempo2_fake_simulate(parfile, rms_sub, S_Band.subfreq[j], S_Band.subbw, **kw_args)
+                tempo2_fake_simulate(parfile, rms_sub, S_Band.subfreq[j], S_Band.subbw,
+                                     ranidum=randwn_val, **kw_args)
                 target = f"{psrn}_S_{j + 1}.tim"
                 os.rename(datadir + extradir + f"{psrn}.simulate", datadir + extradir + kw_args['timd'] + target)
                 timlines.append(f"INCLUDE {target} \n")
@@ -556,8 +624,9 @@ if __name__ == '__main__':
         tppsr.append(psr)
 
     if not kw_args['skipinject']:
-        for parfile, psrn, psr in zip(par_files, psrnlist, tppsr):
-            psrinject = inject_noise(psr, parfile, **kw_args)
+        for idx, (parfile, psrn, psr) in enumerate(zip(par_files, psrnlist, tppsr)):
+            randrn_val = randrn_list[idx]
+            psrinject = inject_noise(psr, parfile, ranidum=randrn_val, **kw_args)
 
             tp = datadir + extradir + kw_args['timd'] + psrn
             descr = describe_name(**kw_args).split("%GWB")[0]
