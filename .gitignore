@@ -1,0 +1,14 @@
+old/
+CW50/
+*.ipynb
+.ipynb_checkpoints/
+fs.py
+pl.py
+violin.py
+fsfitpl.py
+fitPLtoFS.py
+__pycache__/
+*.pyc
+.idea/
+.idea/
+*.iml
