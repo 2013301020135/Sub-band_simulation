@@ -23,6 +23,21 @@ from tqdm import tqdm
 from concurrent.futures import ProcessPoolExecutor, as_completed
 # from datetime import datetime
 
+VARY_PARAM_MAP = {
+    'rlzno': {'args_field': 'rlzno', 'type': int, 'in_log': False, 'valid_range': (1, 12)},
+    'refsig': {'args_field': 'refsig', 'type': float, 'in_log': False, 'valid_range': (1e-4, 10)},
+    'refgamma': {'args_field': 'refgamma', 'type': float, 'in_log': False, 'valid_range': (-5., 5.)},
+    'rnamp': {'args_field': 'rnamp', 'type': float, 'in_log': True, 'valid_range': (-18, -10)},
+    'rngamma': {'args_field': 'rngamma', 'type': float, 'in_log': False, 'valid_range': (0, 7)},
+    'rnc': {'args_field': 'rnc', 'type': int, 'in_log': False, 'valid_range': (10, 1000)},
+    'dmnamp': {'args_field': 'dmnamp', 'type': float, 'in_log': True, 'valid_range': (-18, -10)},
+    'dmngamma': {'args_field': 'dmngamma', 'type': float, 'in_log': False, 'valid_range': (0, 7)},
+    'dmnc': {'args_field': 'dmnc', 'type': int, 'in_log': False, 'valid_range': (10, 1000)},
+    'gwbamp': {'args_field': 'gwbamp', 'type': float, 'in_log': True, 'valid_range': (-18, -10)},
+    'gwbgamma': {'args_field': 'gwbgamma', 'type': float, 'in_log': False, 'valid_range': (0, 7)},
+    'gwbnpts': {'args_field': 'gwbnpts', 'type': int, 'in_log': False, 'valid_range': (10, 1000)},
+    }
+
 
 def validate_parameter(config, value):
     """Verify that the varying parameter's values are in its valid range.
@@ -73,7 +88,7 @@ def build_task_params(**kwargs):
     return params_list
 
 
-def monitored_parallel_execute(func, params, dscrb):
+def monitored_parallel_execute(func, params, dscrb, **kwargs):
     """Monitor the execution of parallel tasks with tqdm progress bar.
 
     :param func: the function to run in parallel
@@ -81,7 +96,7 @@ def monitored_parallel_execute(func, params, dscrb):
     :param dscrb: the description for the progress bar
     """
     results = []
-    with ProcessPoolExecutor(max_workers=8) as executor:
+    with ProcessPoolExecutor(max_workers=kwargs['ncore']) as executor:
         futures = {executor.submit(func, **p): i for i, p in enumerate(params)}
         with tqdm(total=len(params), desc=dscrb) as pbar:
             for future in as_completed(futures):
@@ -138,7 +153,9 @@ def extract_results(paras, **kwargs):
     :param paras: the list containing the parameter dictionaries for all realizations
     """
     entry = []
-    source_idx = ['Pulsars list', 'No. of sources', 'Telescope', 'No. of arrays', 'Strategy', 'No. of realization']
+    # MODIFIED: added 'ranidum_seed' and 'ranidum_list' to source_idx
+    source_idx = ['Pulsars list', 'No. of sources', 'randwn_seed', 'randwn_list', 'randrn_seed', 'randrn_list', 
+                  'randnum', 'Telescope', 'No. of arrays', 'Strategy', 'No. of realization']
     observe_idx = ['MJD start', 'MJD end', 'Cadence', 'No. of observation', 'Max hour angle', 'Random hour angle']
     band_idx = ['UHF ratios', 'UHF arrays', 'UHF subbands', 'UHF central freq', 'UHF bandwidth', 'UHF precision',
                 'L ratios', 'L arrays', 'L subbands', 'L central freq', 'L bandwidth', 'L precision',
@@ -163,6 +180,28 @@ def extract_results(paras, **kwargs):
         datad, pfiles, psrs = fT.psr_list(p['datadir'])
         s['Pulsars list'] = " ".join(str(psrn) for psrn in psrs)
         s['No. of sources'], s['Telescope'], s['No. of arrays'] = len(psrs), p['tel'], p['narray']
+        # MODIFIED: add ranidum_seed and ranidum_list
+        s['randwn_seed'] = p['randwnsd']  # the seed used to generate the list
+        s['randrn_seed'] = p['randrnsd']  # the seed used to generate the list
+        # Attempt to read the per-pulsar seed list from the CSV file
+        extd = fT.make_directories(p['datadir'], p['testd'], p['comtd'], p['reald'])
+        seed_csv = os.path.join(p['datadir'], extd, p['timd'], 'psr_seeds.csv')
+        if os.path.exists(seed_csv):
+            try:
+                df_seeds = pd.read_csv(seed_csv)
+                # Ensure the order matches the pulsar list; but we can just take the 'Seed' column
+                wnseed_list = df_seeds['WN Seed'].tolist()
+                rnseed_list = df_seeds['RN Seed'].tolist()
+                s['randwn_list'] = " ".join(map(str, wnseed_list))
+                s['randrn_list'] = " ".join(map(str, rnseed_list))
+            except Exception as e:
+                logging.warning(f"Could not read seed CSV {seed_csv}: {e}")
+                s['randwn_list'] = None
+                s['randrn_list'] = None
+        else:
+            s['ranidum_list'] = None
+        s['randnum'] = p['randnum']
+        # Continue with existing fields
         s['MJD start'], s['MJD end'], s['Cadence'], s['No. of observation'] = p['mjds'], p['mjde'], p['cad'], p['nobs']
         s['Max hour angle'], s['Random hour angle'] = p['maxha'], p['rha']
         s['Strategy'], s['No. of realization'] = p['strategy'], p['rlzno']
@@ -195,9 +234,12 @@ def extract_results(paras, **kwargs):
         else:
             s['GWB log10amp'], s['GWB gam'], s['GWB points num'] = None, None, None
             s['GWB no corr'], s['GWB lmax'], s['GWB lowest freq'] = None, None, None
-        extd = fT.make_directories(p['datadir'], p['testd'], p['comtd'], p['reald'])
         posts = f"{p['datadir']}{extd}{p['chaind']}/posterior.txt"
-        sum_slt = {**s, **fit, **load_posteriors(posts)}
+        if os.path.exists(posts):
+            sum_slt = {**s, **fit, **load_posteriors(posts)}
+        else:
+            logging.warning(f"Posterior file missing: {posts}")
+            sum_slt = {**s, **fit}
         series_slt = pd.Series(sum_slt, index=sum_idx)
         entry.append(series_slt)
     frame_slt = pd.DataFrame(entry)
@@ -238,8 +280,11 @@ def generate_toa(**kwargs):
         command.extend(["--rlzno", str(kwargs['rlzno'])])
     if kwargs['rha']:
         command.extend(["--rha"])
-    if kwargs['ranidum'] is not None:
-        command.extend(["--ranidum", str(kwargs['ranidum'])])
+    # MODIFIED: now randseed is a single integer seed, pass directly
+    if kwargs['randwnsd'] is not None:
+        command.extend(["--randwnsd", str(kwargs['randwnsd'])])
+    if kwargs['randrnsd'] is not None:
+        command.extend(["--randrnsd", str(kwargs['randrnsd'])])
     if kwargs['randnum'] is not None:
         command.extend(["--randnum", str(kwargs['randnum'])])
     if kwargs['skipfake']:
@@ -378,11 +423,11 @@ def execute_pipeline(**kwargs):
         if kwargs['refit'] is None:
             # Step 1: ToA simulation
             logging.info("===Begin simulated ToA generation===")
-            if kwargs['vary'] in ["refsig", "refgamma"] or (kwargs['vary'] == "rlzno" and kwargs['ranidum'] is None):
+            if kwargs['vary'] in ["refsig", "refgamma"] or (kwargs['vary'] == "rlzno" and kwargs['randwnsd'] is None and kwargs['randrnsd'] is None):
                 toa_params = build_task_params(**kwargs)
                 logging.info(f"Successfully constructed parameters lists for {len(toa_params)} tasks")
                 # Construct parameters lists and record    
-                generate_results = monitored_parallel_execute(generate_toa, toa_params, "ToA progress")
+                generate_results = monitored_parallel_execute(generate_toa, toa_params, "ToA progress", **kwargs)
             else:
                 logging.info("===Skip ToA injection===")
                 if kwargs['faketoa'] is None:
@@ -430,7 +475,7 @@ def execute_pipeline(**kwargs):
                         if ('_%' in f or '_injected' in f) and os.path.isfile(os.path.join(destdir, f)):
                             os.remove(os.path.join(destdir, f))
                 logging.info("===Copy fake ToAs finished===")    
-                generate_results = monitored_parallel_execute(generate_toa, toa_params, "ToA progress")
+                generate_results = monitored_parallel_execute(generate_toa, toa_params, "ToA progress", **kwargs)
             # Check results
             success_generate = [res for res in generate_results if res == 0]
             if len(success_generate) != len(toa_params):
@@ -468,7 +513,7 @@ def execute_pipeline(**kwargs):
         mcmc_params = toa_params[:len(success_generate)]
         logging.info(f"Successfully constructed parameters lists for {len(mcmc_params)} tasks")
         # The original input parameters for MCMC
-        mcmc_results = monitored_parallel_execute(mcmc_fit, mcmc_params, "MCMC progress")
+        mcmc_results = monitored_parallel_execute(mcmc_fit, mcmc_params, "MCMC progress", **kwargs)
         # Check results
         success_mcmc = [res for res in mcmc_results if res == 0]
         if len(success_mcmc) != len(mcmc_params):
@@ -480,7 +525,7 @@ def execute_pipeline(**kwargs):
         plot_params = mcmc_params[:len(success_mcmc)]
         logging.info(f"Successfully constructed parameters lists for {len(plot_params)} tasks")
         # The original input parameters for plotting
-        plot_results = monitored_parallel_execute(draw_plots, plot_params, "Plot progress")
+        plot_results = monitored_parallel_execute(draw_plots, plot_params, "Plot progress", **kwargs)
         # Check results
         success_plot = [res for res in plot_results if (res[0] == res[1] == res[2] == 0)]
         if len(success_plot) != len(plot_params):
@@ -546,8 +591,10 @@ if __name__ == '__main__':
     parser.add_argument('--sigl', '--sigma-l', type=float, default=1, help='The rms of noise in L Band in ns')
     parser.add_argument('--sigs', '--sigma-s', type=float, default=1, help='The rms of noise in S Band in ns')
     parser.add_argument('--narray', '--num-array', type=int, default=64, help='Number of total arrays')
-    parser.add_argument('--ranidum', '--random-tempo2-seed', type=int, default=None, help='Specify random tempo2 seed')
-    parser.add_argument('--randnum', '--random-number-seed', type=int, default=None, help='Specify random number seed')
+    # MODIFIED: keep randseed as a single integer (seed)
+    parser.add_argument('--randwnsd', '--random-white-seed', type=int, default=None, help='Seed for generating per-pulsar white noise tempo2 random seeds (negative seven-digit integers).')
+    parser.add_argument('--randrnsd', '--random-red-seed', type=int, default=None, help='Seed for generating per-pulsar red noise tempo2 random seeds (negative seven-digit integers).')
+    parser.add_argument('--randnum', '--random-number-seed', type=int, default=None, help='Specify random number seed for GWB only.')
     parser.add_argument('--tel', type=str, default='meerkat', help='The name of the telescope')
     parser.add_argument('--refsig', '--reference-sigma', type=float, default=1,
                         help='The rms of Gaussian noise in micro-second when all telescope are in reference frequency')
@@ -663,8 +710,8 @@ if __name__ == '__main__':
                  'bwuhf', 'bwl', 'bws', 'siguhf', 'sigl', 'sigs', 'wfp', 'rfp', 'dfp', 'rul', 'dul',
                  'rn', 'rnamp', 'rngamma', 'rnc', 'rntspan', 'rnnb', 'dmn', 'dmnamp', 'dmngamma', 'dmnc', 'dmnnb',
                  'gwb', 'gwbamp', 'gwbgamma', 'gwbnpts', 'gwbnb', 'lmax', 'turnover', 'gwbf0', 'gwbbeta', 'gwbpower',
-                 'gwbhowml', 'nocorr', 'vary', 'values', 'workd', 'entd', 'ranidum', 'randnum', 'faketoa', 'refit', 
-                 'ncore', 'maxobs', 'samp', 'niter', 'burn', 'rlzno', 'strategy', 'sumnam']
+                 'gwbhowml', 'nocorr', 'vary', 'values', 'workd', 'entd', 'randwnsd', 'randrnsd', 'randnum', 
+                 'faketoa', 'refit', 'ncore', 'maxobs', 'samp', 'niter', 'burn', 'rlzno', 'strategy', 'sumnam']
     kw_args = {key: getattr(args, key) for key in args_keys if hasattr(args, key)}
     datadir, par_files, psrnlist = fT.psr_list(datad=kw_args['datadir'], pf=kw_args['parfile'])
     kw_args['datadir'], kw_args['parfiles'], kw_args['psrnlist'] = datadir, par_files, psrnlist
@@ -682,21 +729,6 @@ if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s',
                         handlers=[logging.FileHandler(f"{kw_args['datadir']}pipeline_{kw_args['vary']}_"
                                                       f"{kw_args['reald']}.log", mode='a'), logging.StreamHandler()])
-
-    VARY_PARAM_MAP = {
-        'rlzno': {'args_field': 'rlzno', 'type': int, 'in_log': False, 'valid_range': (1, 12)},
-        'refsig': {'args_field': 'refsig', 'type': float, 'in_log': False, 'valid_range': (1e-4, 10)},
-        'refgamma': {'args_field': 'refgamma', 'type': float, 'in_log': False, 'valid_range': (-5., 5.)},
-        'rnamp': {'args_field': 'rnamp', 'type': float, 'in_log': True, 'valid_range': (-18, -10)},
-        'rngamma': {'args_field': 'rngamma', 'type': float, 'in_log': False, 'valid_range': (0, 7)},
-        'rnc': {'args_field': 'rnc', 'type': int, 'in_log': False, 'valid_range': (10, 1000)},
-        'dmnamp': {'args_field': 'dmnamp', 'type': float, 'in_log': True, 'valid_range': (-18, -10)},
-        'dmngamma': {'args_field': 'dmngamma', 'type': float, 'in_log': False, 'valid_range': (0, 7)},
-        'dmnc': {'args_field': 'dmnc', 'type': int, 'in_log': False, 'valid_range': (10, 1000)},
-        'gwbamp': {'args_field': 'gwbamp', 'type': float, 'in_log': True, 'valid_range': (-18, -10)},
-        'gwbgamma': {'args_field': 'gwbgamma', 'type': float, 'in_log': False, 'valid_range': (0, 7)},
-        'gwbnpts': {'args_field': 'gwbnpts', 'type': int, 'in_log': False, 'valid_range': (10, 1000)},
-    }
 
     try:
         # Make the test directory for this test
