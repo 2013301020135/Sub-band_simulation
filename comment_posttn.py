@@ -17,16 +17,18 @@ parser.add_argument('-r', '--red', action='store_true', help='Comment out the RN
 
 def comment_posttn(parfile, jump=True, wn=True, rndm=True):
     """Comment out the JUMP and TN parameters in the posttn parfiles."""
-    if "-posttn" in parfile:
+    if ".par" in parfile:
         parlines = []
         with open(parfile) as f:
             for line in f:
                 e = line.split()
-                if jump and "JUMP" in line:
+                if jump and (e[0].startswith("JUMP") or e[0].startswith("FDJUMP")): #" JUMP" in line:
                     parlines.append("# "+line)
-                elif wn and e[0].startswith("TNE"):  # ("TNEF" in e[0] or "TNEQ" in e[0]):
+                elif wn and (e[0].startswith("TNEF") or e[0].startswith("TNEQ") or e[0].startswith("TNECORR")): # e[0].startswith("TNE"):
                     parlines.append("# " + line)
                 elif rndm and (e[0].startswith("TNRed") or e[0].startswith("TNDM")):
+                    parlines.append("# " + line)
+                elif e[0].startswith("TNsubtractPoly"):
                     parlines.append("# " + line)
                 elif e[0] == "ECC" and len(e) > 3 and float(e[2]) == 1:
                     newline = e[0] + "            " + e[1] + "   " + e[3] + "\n"
@@ -36,10 +38,11 @@ def comment_posttn(parfile, jump=True, wn=True, rndm=True):
                     parlines.append(newline)
                 else:
                     parlines.append(line)
-        newpar = parfile.split("-posttn")[0]+".par"
+        os.remove(parfile)
+        newpar = parfile.split(".")[0]+".par"
+        #newpar = parfile.split("-posttn")[0]+".par"
         with open(newpar, "w") as newf:
             newf.writelines(parlines)
-        os.remove(parfile)
         return newpar
     else:
         return parfile
